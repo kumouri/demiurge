@@ -29,7 +29,8 @@ executor shells out to the Claude Code CLI (`claude -p`), **subscription-billed*
 invocation scrub `ANTHROPIC_API_KEY` (auth = `claude` login or `CLAUDE_CODE_OAUTH_TOKEN`); same
 `mcp-servers.json` contract rendered to `--mcp-config` + `--strict-mcp-config`; spec
 `action_space.local_tools` map onto CLI built-in tools via `--allowedTools` (need statements may
-declare them via `local_tools`); `max_steps` is advisory, the duration budget is the hard
+declare them via `local_tools`); every delegation runs isolated from the operator's context and a
+Bash grant's path also works by its full spellings (ADR 0007); `max_steps` is advisory, the duration budget is the hard
 timeout), `demiurge.delegate` (A2A client + the append-only per-Archon
 task ledger `stable/<id>/ledger.jsonl` that curation reads — the one part of the stable that
 *churns*, so `--ledger-dir` relocates it for operators tracking their stable in git; it appends on

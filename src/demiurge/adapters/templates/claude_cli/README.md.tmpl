@@ -29,12 +29,26 @@ The spec's `max_steps` is advisory on this runtime (the CLI exposes no turn
 cap); the hard rail is the spec's `constraints.budget.max_duration_seconds`,
 enforced as a subprocess timeout (default 600 s when the spec declares none).
 
+## Isolation
+
+The Archon runs on its spec alone (ADR 0007): the CLI is started with
+`--setting-sources project,local`, `--disable-slash-commands` and
+`--strict-mcp-config`, and with `CLAUDE_CODE_DISABLE_CLAUDE_MDS`,
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY` and `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS`
+set. No user or ancestor `CLAUDE.md`, auto-memory, user hook, plugin, skill or
+ungranted MCP server reaches it. This project's own `.claude/settings.json`
+still applies. Set `CLAUDE_CLI_OPERATOR_CONTEXT=1` before `deploy` to opt this
+deployment out.
+
 ## Tool grants
 
 Built-in runtime tools declared in the spec's `action_space.local_tools` are
 passed to the CLI as pre-approved `--allowedTools` entries — a local tool's
 `name` is a Claude Code tool name or specifier (e.g. `Bash`, `WebSearch`,
-`Bash(python *)`), defaulting to its alias.
+`Bash(python *)`), defaulting to its alias. A `Bash(...)` grant that names a
+file by a path relative to this directory is also granted by that file's other
+spellings (quoted, absolute, through a resolved link, and on Windows with
+backslashes or as `/c/...`), because the CLI matches a Bash rule as text.
 
 MCP servers declared in `action_space.mcp_servers` carry portable
 `server_ref` identities; mapping those to real connection details is the

@@ -8,6 +8,20 @@ All notable changes to Demiurge are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixes
+
+- **claude-cli: an Archon runs on its spec alone (ADR 0007).** Every delegation used to load the
+  operator's user `CLAUDE.md`, any `CLAUDE.md` above the scaffold, the operator's auto-memory, user
+  hooks and plugins, every skill, the enclosing repo's git status and, with no MCP grant, the
+  account's MCP connectors. The CLI now runs with `--setting-sources project,local`,
+  `--disable-slash-commands`, `--strict-mcp-config` and the three `CLAUDE_CODE_DISABLE_*` switches
+  for instructions, auto-memory and git context. `CLAUDE_CLI_OPERATOR_CONTEXT=1` opts one deployment
+  back in.
+- **claude-cli: a granted Bash tool works by its full path.** A `Bash(...)` grant naming a file by
+  a scaffold-relative path also pre-approves that file quoted, by absolute path, through a resolved
+  junction or symlink, and on Windows with backslashes or as `/c/...`. Before, only the literal
+  spelling of the grant ran.
+
 ### Features
 
 - **`--ledger-dir`: decouple where an Archon's ledger lives from which Archon it is.** The ledger is

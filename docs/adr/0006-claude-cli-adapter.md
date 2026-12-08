@@ -1,6 +1,8 @@
 # ADR 0006 — A second adapter targets the Claude Code CLI (subscription-billed)
 
 - **Status:** Accepted (2026-07-12)
+- **Amended by:** ADR 0007 (isolation from the operator's context; the last consequence
+  below overstated what the scaffold cwd confines)
 
 ## Context
 
