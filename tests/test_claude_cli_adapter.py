@@ -210,3 +210,155 @@ def test_scaffold_requires_a_minted_spec(tmp_path):
     adapter = get_adapter("claude-cli")
     with pytest.raises(FileNotFoundError, match="mint the Archon first"):
         adapter.scaffold(tmp_path / "missing-archon", tmp_path / "scaffolds")
+
+
+# --- An Archon runs on its spec, never on the operator's context (ADR 0007) -------------------
+
+
+def _scaffolded_server(tmp_path):
+    minted = _minted_archon(tmp_path)
+    result = get_adapter("claude-cli").scaffold(minted.archon_dir, tmp_path / "scaffolds")
+    return _load_generated_server(result.scaffold_dir)
+
+
+def test_build_cli_command_isolates_the_archon_from_operator_context(tmp_path):
+    # Measured on claude 2.1.335: without these, every delegation loaded the operator's user
+    # CLAUDE.md, each CLAUDE.md above the scaffold, the operator's auto-memory, user hooks and
+    # plugins, every skill on the machine, and the operator's account MCP connectors.
+    server = _scaffolded_server(tmp_path)
+    command = server.build_cli_command(
+        cli_bin="claude",
+        user_request="hi",
+        instructions="x",
+        model=None,
+        allowed_tools=[],
+        mcp_config_file=None,
+        permission_mode=None,
+    )
+    sources = command[command.index("--setting-sources") + 1]
+    assert sources == "project,local"  # the scaffold's own .claude/settings.json still applies
+    assert "--disable-slash-commands" in command
+    assert "--strict-mcp-config" in command  # no granted servers means no servers at all
+
+    legacy = server.build_cli_command(
+        cli_bin="claude",
+        user_request="hi",
+        instructions="x",
+        model=None,
+        allowed_tools=[],
+        mcp_config_file=None,
+        permission_mode=None,
+        isolated=False,
+    )
+    for flag in ("--setting-sources", "--disable-slash-commands", "--strict-mcp-config"):
+        assert flag not in legacy
+
+
+def test_archon_env_switches_off_operator_instructions(tmp_path, monkeypatch):
+    server = _scaffolded_server(tmp_path)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-never-leak")
+    monkeypatch.delenv(server.OPERATOR_CONTEXT_ENV, raising=False)
+    env = server.archon_env()
+    assert "ANTHROPIC_API_KEY" not in env
+    for name in server.ISOLATION_ENV:
+        assert env[name] == "1", name
+    assert set(server.ISOLATION_ENV) >= {
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+    }
+
+    monkeypatch.setenv(server.OPERATOR_CONTEXT_ENV, "1")  # the documented opt-out
+    opted_out = server.archon_env()
+    assert "ANTHROPIC_API_KEY" not in opted_out  # billing scrub is never optional
+    for name in server.ISOLATION_ENV:
+        assert name not in opted_out or opted_out[name] == os.environ.get(name)
+
+
+def test_invoke_runs_isolated_by_default(tmp_path, monkeypatch):
+    server = _scaffolded_server(tmp_path)
+    spec = yaml.safe_load(server.SPEC_PATH.read_text(encoding="utf-8"))
+    executor = server.ArchonExecutor(spec)
+    seen: dict = {}
+
+    async def fake_exec(*command, **kwargs):
+        seen["command"], seen["env"] = list(command), kwargs["env"]
+
+        class _Proc:
+            returncode = 0
+
+            async def communicate(self):
+                return b"ok", b""
+
+        return _Proc()
+
+    monkeypatch.delenv(server.OPERATOR_CONTEXT_ENV, raising=False)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+    asyncio.run(executor._invoke("do the thing"))
+    assert "--setting-sources" in seen["command"]
+    assert seen["env"]["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"
+
+    monkeypatch.setenv(server.OPERATOR_CONTEXT_ENV, "1")
+    asyncio.run(executor._invoke("do the thing"))
+    assert "--setting-sources" not in seen["command"]
+
+
+# --- A granted tool works by its full path as well as its short name --------------------------
+
+
+def _tool_grant_spec(rule):
+    return {"action_space": {"local_tools": [{"alias": "shoot", "name": rule}, {"alias": "Read"}]}}
+
+
+def test_bash_grant_by_relative_path_also_grants_its_full_paths_posix(tmp_path):
+    server = _scaffolded_server(tmp_path)
+    real = tmp_path / "real-archon"
+    (real / "tools").mkdir(parents=True)
+    (real / "tools" / "shoot.py").write_text("print('x')\n", encoding="utf-8")
+    cwd = tmp_path / "scaffold"
+    (cwd / "archons").mkdir(parents=True)
+    try:
+        (cwd / "archons" / "x").symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable on this host")
+
+    rules = server.builtin_tools(
+        _tool_grant_spec("Bash(python archons/x/tools/shoot.py *)"), cwd=cwd, windows=False
+    )
+    via_cwd = (cwd / "archons/x/tools/shoot.py").as_posix()
+    resolved = (real / "tools" / "shoot.py").resolve().as_posix()
+    assert rules[0] == "Bash(python archons/x/tools/shoot.py *)"  # the spec's own rule first
+    for form in (via_cwd, resolved):
+        assert f"Bash(python {form} *)" in rules
+        assert f'Bash(python "{form}" *)' in rules
+    assert 'Bash(python "archons/x/tools/shoot.py" *)' in rules
+    assert rules[-1] == "Read"
+    assert len(rules) == len(set(rules))
+
+
+def test_bash_grant_full_path_twins_on_windows_spell_every_separator(tmp_path):
+    server = _scaffolded_server(tmp_path)
+    cwd = tmp_path / "scaffold"
+    (cwd / "archons" / "x" / "tools").mkdir(parents=True)
+    (cwd / "archons" / "x" / "tools" / "shoot.py").write_text("", encoding="utf-8")
+    rules = server.builtin_tools(
+        _tool_grant_spec("Bash(python archons/x/tools/shoot.py *)"), cwd=cwd, windows=True
+    )
+    assert 'Bash(python "archons\\x\\tools\\shoot.py" *)' in rules
+    absolute = (cwd / "archons/x/tools/shoot.py").resolve().as_posix()
+    assert f"Bash(python {absolute} *)" in rules
+    backslashed = absolute.replace("/", "\\")
+    assert f'Bash(python "{backslashed}" *)' in rules
+    if absolute[1:3] == ":/":  # a drive path also gets its Git Bash spelling
+        msys = "/" + absolute[0].lower() + absolute[2:]
+        assert f"Bash(python {msys} *)" in rules
+
+
+def test_grants_without_a_relative_file_path_pass_through_unchanged(tmp_path):
+    server = _scaffolded_server(tmp_path)
+    for rule in ("Bash(python *)", "Bash(python archons/missing.py *)", "Bash", "WebSearch"):
+        rules = server.builtin_tools(_tool_grant_spec(rule), cwd=tmp_path, windows=True)
+        assert rules == [rule, "Read"], rule
+    # no cwd given: the spec's grants exactly as written (the pre-existing contract)
+    spec = _tool_grant_spec("Bash(python archons/x/tools/shoot.py *)")
+    assert server.builtin_tools(spec) == ["Bash(python archons/x/tools/shoot.py *)", "Read"]

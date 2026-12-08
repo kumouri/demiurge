@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,8 @@ from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill
 from a2a.types.a2a_pb2 import TaskState
 from starlette.applications import Starlette
 
-SPEC_PATH = Path(__file__).resolve().parent / "archon.agf.yaml"
+SCAFFOLD_DIR = Path(__file__).resolve().parent  # the delegated CLI's cwd, always
+SPEC_PATH = SCAFFOLD_DIR / "archon.agf.yaml"
 MCP_CONFIG_PATH = Path(__file__).resolve().parent / "mcp-servers.json"
 CLI_MCP_CONFIG_PATH = Path(__file__).resolve().parent / "cli-mcp-config.json"
 
@@ -48,7 +50,26 @@ PERMISSION_MODE_ENV = "CLAUDE_CLI_PERMISSION_MODE"  # e.g. "default", "acceptEdi
 # wander the operator's whole disk by default); an operator who needs a specific deployment to
 # read real, wider state opts it in per-deploy via this env var rather than by loosening the spec.
 ADD_DIR_ENV = "CLAUDE_CLI_ADD_DIR"
+# An Archon runs on its spec and nothing else (ADR 0007): the CLI must not load the operator's
+# user CLAUDE.md, a CLAUDE.md above the scaffold (the scaffold usually sits inside the operator's
+# own repo), the operator's auto-memory, user-level hooks or plugins, any skill, or the account's
+# MCP connectors. Each of these is switched off below; measured on claude 2.1.335, every one of
+# them otherwise reached every delegation. Setting this env var to "1" restores the old behaviour
+# for one deployment, for an operator who has decided an Archon should see that context.
+OPERATOR_CONTEXT_ENV = "CLAUDE_CLI_OPERATOR_CONTEXT"
+ISOLATION_ENV = (
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS",  # user + ancestor CLAUDE.md discovery
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",  # the operator's per-project MEMORY.md
+    "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",  # the enclosing repo's git status and log
+)
+#: project and local only: the scaffold's own .claude/settings.json still applies (an operator's
+#: path-scoped allow rules live there); the operator's user settings (hooks, plugins) do not.
+ISOLATED_SETTING_SOURCES = "project,local"
 DEFAULT_TIMEOUT_SECONDS = 600.0  # used when the spec declares no duration budget
+
+
+def isolated() -> bool:
+    return os.environ.get(OPERATOR_CONTEXT_ENV) != "1"
 
 
 def mcp_options(
@@ -86,15 +107,74 @@ def mcp_options(
     return servers, allowed_tools
 
 
-def builtin_tools(spec: dict[str, Any]) -> list[str]:
+def builtin_tools(
+    spec: dict[str, Any], cwd: Path | None = None, windows: bool | None = None
+) -> list[str]:
     """Runtime-builtin tool grants from the spec's action_space.local_tools.
 
     On this runtime a local tool's ``name`` is a Claude Code tool name or
     specifier (e.g. ``Bash``, ``WebSearch``, ``Bash(python *)``); it defaults
     to the alias. These become `--allowedTools` entries, i.e. pre-approved.
+
+    Given the CLI's ``cwd``, a ``Bash(...)`` grant that names a tool by a
+    cwd-relative file path also grants that same file by its full paths
+    (see :func:`path_twins`): the CLI matches a Bash rule as literal text.
     """
     grants = (spec.get("action_space") or {}).get("local_tools") or []
-    return [grant.get("name") or grant["alias"] for grant in grants]
+    rules: list[str] = []
+    for grant in grants:
+        rule = grant.get("name") or grant["alias"]
+        for form in [rule, *(path_twins(rule, cwd, windows) if cwd is not None else [])]:
+            if form not in rules:
+                rules.append(form)
+    return rules
+
+
+def path_twins(rule: str, cwd: Path, windows: bool | None = None) -> list[str]:
+    """Every other spelling of a ``Bash(...)`` grant's cwd-relative file path.
+
+    The CLI matches ``Bash(python tools/x.py *)`` as literal text, so the same
+    tool called as ``python "tools/x.py"``, by its absolute path, or through the
+    real path behind a junction or symlink was refused (measured on claude
+    2.1.335: twelve spellings, one allowed). This returns the same rule with that
+    token spelled each of those ways, quoted and unquoted: relative, absolute
+    under ``cwd``, and absolute after resolving links; on Windows also with
+    backslashes and as a Git Bash ``/c/...`` path. Each names the one file the
+    spec granted and nothing else. A rule with no token naming an existing file
+    under ``cwd`` yields nothing.
+    """
+    windows = os.name == "nt" if windows is None else windows
+    match = re.fullmatch(r"Bash\((.*)\)", rule.strip())
+    if not match:
+        return []
+    words = match.group(1).split(" ")
+    for index, word in enumerate(words):
+        if "/" not in word or word.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", word):
+            continue
+        path = Path(cwd) / word
+        if not path.is_file():
+            continue
+        spellings: list[str] = []
+        for base in (word, path.absolute().as_posix(), path.resolve().as_posix()):
+            forms = [base]
+            if windows:
+                forms.append(base.replace("/", "\\"))
+                if re.match(r"^[A-Za-z]:/", base):
+                    forms.append("/" + base[0].lower() + base[2:])
+            for form in forms:
+                for spelled in (form, f'"{form}"'):
+                    if " " in spelled and not spelled.startswith('"'):
+                        continue  # an unquoted path with a space is not one shell word
+                    if "," in spelled:
+                        continue  # --allowedTools is comma-joined
+                    spellings.append(spelled)
+        twins = []
+        for spelled in spellings:
+            twin = "Bash(" + " ".join([*words[:index], spelled, *words[index + 1 :]]) + ")"
+            if twin != rule and twin not in twins:
+                twins.append(twin)
+        return twins
+    return []
 
 
 def write_cli_mcp_config(servers: dict[str, Any], path: Path = CLI_MCP_CONFIG_PATH) -> Path | None:
@@ -112,6 +192,14 @@ def scrubbed_env() -> dict[str, str]:
     return env
 
 
+def archon_env() -> dict[str, str]:
+    """The CLI's env: the billing scrub, plus the isolation switches (ADR 0007)."""
+    env = scrubbed_env()
+    if isolated():
+        env.update({name: "1" for name in ISOLATION_ENV})
+    return env
+
+
 def build_cli_command(
     *,
     cli_bin: str,
@@ -122,8 +210,13 @@ def build_cli_command(
     mcp_config_file: Path | None,
     permission_mode: str | None,
     add_dirs: list[str] | None = None,
+    isolated: bool = True,
 ) -> list[str]:
-    """Compose the one-shot `claude -p` invocation for a delegated task (pure)."""
+    """Compose the one-shot `claude -p` invocation for a delegated task (pure).
+
+    ``isolated`` (the default, ADR 0007) keeps the operator's context out: user
+    settings, every skill and command, and any MCP server the spec did not grant.
+    """
     command = [
         cli_bin,
         "-p",
@@ -141,6 +234,10 @@ def build_cli_command(
         # --strict-mcp-config keeps the Archon to exactly its granted servers,
         # ignoring whatever else the operator's machine has configured.
         command += ["--mcp-config", str(mcp_config_file), "--strict-mcp-config"]
+    if isolated:
+        command += ["--setting-sources", ISOLATED_SETTING_SOURCES, "--disable-slash-commands"]
+        if "--strict-mcp-config" not in command:
+            command.append("--strict-mcp-config")  # no granted servers: no servers at all
     if permission_mode:
         command += ["--permission-mode", permission_mode]
     if add_dirs:
@@ -164,7 +261,7 @@ class ArchonExecutor(AgentExecutor):
         budget = (spec.get("constraints") or {}).get("budget") or {}
         self._timeout: float = float(budget.get("max_duration_seconds") or DEFAULT_TIMEOUT_SECONDS)
         servers, mcp_tools = mcp_options(spec)
-        self._allowed_tools = builtin_tools(spec) + mcp_tools
+        self._allowed_tools = builtin_tools(spec, cwd=SCAFFOLD_DIR) + mcp_tools
         self._mcp_config_file = write_cli_mcp_config(servers)
 
     async def _invoke(self, user_request: str) -> str:
@@ -182,11 +279,12 @@ class ArchonExecutor(AgentExecutor):
             mcp_config_file=self._mcp_config_file,
             permission_mode=os.environ.get(PERMISSION_MODE_ENV),
             add_dirs=add_dirs,
+            isolated=isolated(),
         )
         process = await asyncio.create_subprocess_exec(
             *command,
-            cwd=Path(__file__).resolve().parent,
-            env=scrubbed_env(),
+            cwd=SCAFFOLD_DIR,
+            env=archon_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
